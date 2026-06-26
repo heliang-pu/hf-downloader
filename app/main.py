@@ -29,6 +29,8 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/data/state"))
 MIRROR_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com")
 OFFICIAL_ENDPOINT = "https://huggingface.co"
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "1"))
+# 单个任务网络失败时自动重试次数（hf 断点续传，重试只补未完成文件）
+MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 # 宿主机真实根路径（界面显示/复制用；容器内是 DOWNLOAD_ROOT=/data/downloads）
 HOST_ROOT = os.environ.get("HOST_DOWNLOAD_ROOT", str(DOWNLOAD_ROOT))
 # Homepage 上 lerobot 可视化容器地址（用于“在可视化里打开”）
@@ -174,6 +176,64 @@ def resolve_total_size(api: HfApi, repo_id, repo_type, revision, includes):
     return total, count
 
 
+def _download_attempt(job, cmd, env, target, log_path):
+    """跑一次 hf download 子进程并监控进度。返回 returncode(int) 或 'canceled'。"""
+    total = job.get("total_bytes", 0)
+    try:
+        logf = open(log_path, "ab")
+        proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=subprocess.STDOUT)
+    except Exception as e:
+        try:
+            log_path.write_text(f"无法启动下载进程: {e}\n")
+        except Exception:
+            pass
+        return 1
+    job["pid"] = proc.pid
+    last_bytes = dir_size(target)
+    last_t = time.time()
+    while True:
+        ret = proc.poll()
+        if job.get("cancel"):
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            job["status"] = "canceled"
+            job["finished_at"] = now_iso()
+            job["end_ts"] = time.time()
+            job["speed"] = 0
+            save_jobs()
+            try:
+                logf.close()
+            except Exception:
+                pass
+            return "canceled"
+        if ret is not None:
+            break
+        cur = dir_size(target)
+        t = time.time()
+        dt = max(t - last_t, 0.001)
+        speed = max((cur - last_bytes) / dt, 0)
+        job["downloaded_bytes"] = cur
+        job["speed"] = speed
+        if total > 0:
+            job["percent"] = min(round(cur / total * 100, 1), 100.0)
+            job["eta_seconds"] = int((total - cur) / speed) if speed > 1 else 0
+        last_bytes = cur
+        last_t = t
+        save_jobs()
+        time.sleep(1.5)
+    try:
+        logf.close()
+    except Exception:
+        pass
+    return proc.returncode
+
+
 def run_job(job_id):
     with jobs_lock:
         job = jobs.get(job_id)
@@ -215,78 +275,39 @@ def run_job(job_id):
     env = dict(os.environ)
     env["HF_ENDPOINT"] = endpoint
     env["HF_HUB_DISABLE_XET"] = "1"
+    env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")  # 加大握手/读取超时，抗网络抖动
     env.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
+    log_path = DATA_DIR / f"{job_id}.log"
     job["status"] = "downloading"
     save_jobs()
 
-    log_path = DATA_DIR / f"{job_id}.log"
-    try:
-        logf = open(log_path, "wb")
-        proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=subprocess.STDOUT)
-    except Exception as e:
-        job["status"] = "error"
-        job["error"] = f"无法启动下载进程: {e}"
-        job["finished_at"] = now_iso()
-        job["end_ts"] = time.time()
-        save_jobs()
-        return
-
-    job["pid"] = proc.pid
-    last_bytes = dir_size(target)
-    last_t = time.time()
-
-    while True:
-        ret = proc.poll()
+    # 失败自动重试：hf 断点续传，重试只补未完成的文件
+    rc = None
+    for attempt in range(1, MAX_RETRIES + 1):
         if job.get("cancel"):
-            try:
-                proc.terminate()
-                proc.wait(timeout=10)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            job["status"] = "canceled"
-            job["finished_at"] = now_iso()
-            job["end_ts"] = time.time()
-            job["speed"] = 0
-            save_jobs()
-            try:
-                logf.close()
-            except Exception:
-                pass
-            return
-        if ret is not None:
             break
-        cur = dir_size(target)
-        t = time.time()
-        dt = max(t - last_t, 0.001)
-        speed = max((cur - last_bytes) / dt, 0)
-        job["downloaded_bytes"] = cur
-        job["speed"] = speed
-        if total > 0:
-            job["percent"] = min(round(cur / total * 100, 1), 100.0)
-            job["eta_seconds"] = int((total - cur) / speed) if speed > 1 else 0
-        last_bytes = cur
-        last_t = t
-        save_jobs()
-        time.sleep(1.5)
-
-    try:
-        logf.close()
-    except Exception:
-        pass
+        if attempt > 1:
+            job["message"] = f"网络中断，自动重试 {attempt}/{MAX_RETRIES}…"
+            save_jobs()
+        rc = _download_attempt(job, cmd, env, target, log_path)
+        if rc == "canceled":
+            return
+        if rc == 0:
+            break
+        if attempt < MAX_RETRIES:
+            time.sleep(5)
 
     cur = dir_size(target)
     job["downloaded_bytes"] = cur
     job["speed"] = 0
     job["eta_seconds"] = 0
     job["end_ts"] = time.time()
-    if proc.returncode == 0:
+    job["message"] = ""
+    if rc == 0:
         job["status"] = "completed"
         job["percent"] = 100.0
-        if total <= 0:
+        if job.get("total_bytes", 0) <= 0:
             job["total_bytes"] = cur
     else:
         job["status"] = "error"
@@ -295,7 +316,7 @@ def run_job(job_id):
             tail = log_path.read_text(errors="ignore")[-800:]
         except Exception:
             pass
-        job["error"] = f"下载失败 (exit {proc.returncode})。日志尾部:\n{tail}"
+        job["error"] = f"下载失败（重试 {MAX_RETRIES} 次后仍失败, exit {rc}）。日志尾部:\n{tail}"
     job["finished_at"] = now_iso()
     save_jobs()
 
@@ -409,6 +430,29 @@ def delete_job(job_id: str):
         jobs.pop(job_id, None)
     save_jobs()
     return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        if job["status"] not in ("error", "interrupted", "canceled"):
+            raise HTTPException(400, "只有失败/中断/已取消的任务可重试")
+        # 重置并重新入队，hf 会断点续传补完已下载的部分
+        job["status"] = "queued"
+        job["error"] = ""
+        job["message"] = "重试排队中…"
+        job["cancel"] = False
+        job["speed"] = 0
+        job["eta_seconds"] = 0
+        job["finished_at"] = ""
+        job["end_ts"] = None
+        job["start_ts"] = None
+    save_jobs()
+    work_queue.put(job_id)
+    return {"ok": True, "id": job_id}
 
 
 @app.get("/api/disk")
@@ -738,6 +782,7 @@ async function start(){
 }
 async function cancel(id){await fetch('/api/jobs/'+id+'/cancel',{method:'POST'});refresh()}
 async function del(id){await fetch('/api/jobs/'+id+'/delete',{method:'POST'});refresh()}
+async function retry(id){await fetch('/api/jobs/'+id+'/retry',{method:'POST'});refresh()}
 
 const NAMES={downloading:'下载中',resolving:'解析中',queued:'排队',completed:'完成',error:'失败',canceled:'已取消',interrupted:'中断'};
 async function refresh(){
@@ -755,9 +800,13 @@ async function refresh(){
     if(j.status==='downloading') tm=`已用 ${j.elapsed_h||'-'}<div class="meta">剩 ${j.eta_h||'…'}</div>`;
     else if(j.duration_h) tm=`耗时 ${j.duration_h}`;
     const err=j.error?`<details><summary>错误详情</summary><pre>${esc(j.error)}</pre></details>`:'';
-    const act=(['queued','resolving','downloading'].includes(j.status))
-      ?`<button class="btn-sm danger" onclick="cancel('${j.id}')">取消</button>`
-      :`<button class="btn-sm" onclick="del('${j.id}')">删除</button>`;
+    let act;
+    if(['queued','resolving','downloading'].includes(j.status))
+      act=`<button class="btn-sm danger" onclick="cancel('${j.id}')">取消</button>`;
+    else if(['error','interrupted','canceled'].includes(j.status))
+      act=`<button class="btn-sm go" onclick="retry('${j.id}')">重试</button> <button class="btn-sm" onclick="del('${j.id}')">删除</button>`;
+    else
+      act=`<button class="btn-sm" onclick="del('${j.id}')">删除</button>`;
     return `<tr><td><div class="repo">${esc(j.repo_id)}</div><div class="meta">${j.repo_type} · ${j.mirror?'镜像':'官方'} · ${j.id}</div>${err}</td>
       <td><span class="pill s-${j.status}">${NAMES[j.status]||j.status}</span></td>
       <td>${prog}</td><td>${sz}${spd}</td><td>${tm}</td><td>${act}</td></tr>`;
