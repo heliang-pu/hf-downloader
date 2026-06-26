@@ -1,0 +1,25 @@
+services:
+  hf-downloader:
+    build: .
+    image: hf-downloader:latest
+    container_name: hf-downloader
+    environment:
+      TZ: Asia/Shanghai
+      # 默认走国内镜像；单个任务可在界面里切回官方源
+      HF_ENDPOINT: https://hf-mirror.com
+      HF_HUB_DISABLE_XET: "1"
+      # gated/私有仓库的访问令牌，从同目录 .env 读取（不填则匿名下载公开仓库）
+      HF_TOKEN: ${HF_TOKEN:-}
+      # 并发下载任务数（顺序执行更稳，可调大）
+      MAX_WORKERS: "1"
+      # LeRobot 可视化容器地址（已下载库里“可视化”按钮跳转）
+      LEROBOT_VIZ_URL: http://192.168.1.123:7861/
+      # 宿主机真实根路径（界面显示/复制用，区别于容器内 /data/downloads）
+      HOST_DOWNLOAD_ROOT: /volume1/FermiBot/huggingface
+    volumes:
+      - /volume1/FermiBot/huggingface:/data/downloads   # 下载落盘根目录
+      - ./cache:/data/cache                    # HF 缓存
+      - ./state:/data/state                    # 任务历史
+    ports:
+      - 8095:8000
+    restart: unless-stopped
