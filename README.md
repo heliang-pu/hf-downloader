@@ -1,9 +1,11 @@
 # hf-downloader
 
-NAS 上的 HuggingFace 下载器（FastAPI + huggingface-cli）。
+NAS 上的 HuggingFace 下载器（FastAPI + `hf` CLI）。下载开源模型/数据集，自带 Web UI、HF 在线搜索、已下载库管理，并为 [Homepage](https://gethomepage.dev/) 提供进度 widget。
 
-- Web UI / API: `http://192.168.1.123:8095/`
-- 下载落盘: `/volume1/FermiBot/huggingface/<models|datasets>/<repo_id>`（FermiBot 共享内，File Station 可直接浏览）
+> 下方 `<NAS_IP>` 与下载目录请替换成你的实际值（见 `compose.yaml` 注释）。
+
+- Web UI / API: `http://<NAS_IP>:8095/`
+- 下载落盘: `<下载目录>/<models|datasets>/<repo_id>`
 - 默认镜像: `hf-mirror.com`（界面可按任务切回官方源；容器内只通镜像，搜索/下载/解析全走镜像）
 - 功能: HF 在线搜索 / 已下载库浏览（LeRobot 识别+可视化跳转）/ 磁盘空间 / 下载用时与 ETA
 - 接口: `/api/widget`(Homepage) `/api/health` `/api/disk` `/api/library` `/api/search`
@@ -12,7 +14,8 @@ NAS 上的 HuggingFace 下载器（FastAPI + huggingface-cli）。
 ## 运维
 
 ```bash
-cd /volume1/docker/hf-downloader
+cd hf-downloader
+cp .env.example .env              # 如需下载 gated/私有仓库，填入 HF_TOKEN
 docker compose up -d --build      # 构建并启动
 docker compose logs -f            # 看日志
 docker compose restart            # 重启
